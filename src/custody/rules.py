@@ -1,0 +1,169 @@
+"""Who holds a sample now, and whether the next step may follow the last one.
+
+Two kinds of problem are kept apart:
+
+* A step that leaves a gap in the record, such as a release by someone who never
+  received the sample, raises ``CustodyError``. The missing step goes in first.
+* A step that did happen but should not have, such as a seal number that doesn't
+  match, is recorded and leaves a ``Finding``. Refusing it would only hide it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from datetime import datetime
+from enum import StrEnum
+
+from custody.events import Action, Event
+
+
+class CustodyError(ValueError):
+    """The event can't follow the ones already on record."""
+
+
+class Status(StrEnum):
+    HELD = "held"
+    IN_TRANSIT = "in transit"
+    DISPOSED = "disposed"
+
+
+class FindingKind(StrEnum):
+    SEAL_MISMATCH = "seal mismatch"
+    SEAL_MISSING = "seal missing"
+    DAMAGED = "damaged"
+    WRONG_RECEIVER = "wrong receiver"
+
+
+@dataclass(frozen=True, slots=True)
+class Finding:
+    """Something about a recorded event that a person has to look at."""
+
+    kind: FindingKind
+    at: datetime
+    by: str
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class Custody:
+    """Where a sample stands after its last event. Each event gives a new one."""
+
+    sample_id: str
+    status: Status
+    holder: str | None
+    expected_receiver: str | None
+    place: str | None
+    seal: str | None
+    seals_used: frozenset[str]
+    updated_at: datetime
+    findings: tuple[Finding, ...] = ()
+
+    @classmethod
+    def begin(cls, event: Event) -> Custody:
+        if event.action is not Action.COLLECTED:
+            raise CustodyError(f"the first event must be collected, not {event.action}")
+        assert event.seal is not None
+        return cls(
+            sample_id=event.sample_id,
+            status=Status.HELD,
+            holder=event.by,
+            expected_receiver=None,
+            place=event.place,
+            seal=event.seal,
+            seals_used=frozenset({event.seal}),
+            updated_at=event.at,
+        )
+
+    def apply(self, event: Event) -> Custody:
+        """Return the state after ``event``, or raise ``CustodyError``."""
+        if event.sample_id != self.sample_id:
+            raise CustodyError(f"event is for {event.sample_id}, not {self.sample_id}")
+        if event.at < self.updated_at:
+            raise CustodyError("event is earlier than the last one on record")
+        if self.status is Status.DISPOSED:
+            raise CustodyError("the sample was disposed of")
+        if event.action is Action.COLLECTED:
+            raise CustodyError("the sample was already collected")
+        if event.action is Action.RECEIVED:
+            return self._receive(event)
+        if self.status is Status.IN_TRANSIT:
+            raise CustodyError(
+                f"the sample is on its way to {self.expected_receiver}; record its receipt first"
+            )
+        if event.by != self.holder:
+            raise CustodyError(f"{event.by} doesn't hold the sample, {self.holder} does")
+
+        now = replace(self, updated_at=event.at)
+        match event.action:
+            case Action.RELEASED:
+                if self.seal is None:
+                    raise CustodyError("seal the container before it changes hands")
+                if event.to == self.holder:
+                    raise CustodyError(f"{event.to} already holds the sample")
+                return replace(
+                    now,
+                    status=Status.IN_TRANSIT,
+                    holder=None,
+                    expected_receiver=event.to,
+                    place=None,
+                )
+            case Action.STORED:
+                return replace(now, place=event.place)
+            case Action.OPENED:
+                if self.seal is None:
+                    raise CustodyError("the container is already open")
+                return replace(now, seal=None)
+            case Action.SEALED:
+                assert event.seal is not None
+                if self.seal is not None:
+                    raise CustodyError(f"the container already carries seal {self.seal}")
+                if event.seal in self.seals_used:
+                    raise CustodyError(f"seal {event.seal} was used on this sample before")
+                return replace(now, seal=event.seal, seals_used=self.seals_used | {event.seal})
+            case _:  # DISPOSED is all that is left
+                return replace(now, status=Status.DISPOSED, holder=None, place=None)
+
+    def _receive(self, event: Event) -> Custody:
+        if self.status is not Status.IN_TRANSIT:
+            raise CustodyError(f"{self.holder} hasn't released the sample")
+        found: list[Finding] = []
+
+        def note(kind: FindingKind, detail: str) -> None:
+            found.append(Finding(kind, event.at, event.by, detail))
+
+        if event.by != self.expected_receiver:
+            note(
+                FindingKind.WRONG_RECEIVER,
+                f"released to {self.expected_receiver}, received by {event.by}",
+            )
+        if event.seal is None:
+            note(FindingKind.SEAL_MISSING, f"seal {self.seal} was not on the container")
+        elif event.seal != self.seal:
+            note(FindingKind.SEAL_MISMATCH, f"expected seal {self.seal}, found {event.seal}")
+        if event.damaged:
+            note(FindingKind.DAMAGED, event.note or "container damaged on arrival")
+        return replace(
+            self,
+            status=Status.HELD,
+            holder=event.by,
+            expected_receiver=None,
+            place=event.place,
+            seal=event.seal,
+            seals_used=self.seals_used | ({event.seal} if event.seal else set()),
+            updated_at=event.at,
+            findings=(*self.findings, *found),
+        )
+
+
+def replay(events: Iterable[Event]) -> Custody:
+    """Work out the current state from a sample's whole history, oldest first."""
+    state: Custody | None = None
+    for number, event in enumerate(events, start=1):
+        try:
+            state = Custody.begin(event) if state is None else state.apply(event)
+        except CustodyError as error:
+            raise CustodyError(f"event {number} ({event.action}): {error}") from error
+    if state is None:
+        raise CustodyError("there are no events")
+    return state
