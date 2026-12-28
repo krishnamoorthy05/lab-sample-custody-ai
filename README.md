@@ -5,7 +5,7 @@ lab sample tracking on FileMaker, with AI checks on results and Teams approvals
 
 A test result is only worth something if you can show whose hands the sample passed through. This project keeps that record and checks it at every step.
 
-**It is being built in small steps.** The custody rules work today. FileMaker, the AI checks and Teams are still to come, and the [roadmap](#roadmap) shows where it stands. All data here is made up.
+**It is being built in small steps.** The custody rules and the log work today. FileMaker, the AI checks and Teams are still to come, and the [roadmap](#roadmap) shows where it stands. All data here is made up.
 
 ## What works now
 
@@ -58,10 +58,42 @@ Three smaller rules follow from that:
 - An open container can't change hands until it has a new seal, and a seal number is never used twice on one sample.
 - Every time needs a time zone, because samples travel.
 
+## A log that shows changes
+
+A custody record is only useful if nobody can quietly fix it afterwards. The log keeps the events of every sample in order, and each entry carries a hash of itself and of the entry before it.
+
+Here somebody changes the third entry to hide the wrong seal from the example above:
+
+```python
+from dataclasses import replace
+
+from custody import Log, LogError, verify
+
+log = Log()
+for event in history:
+    log.append(event)
+
+entries = list(log.entries)
+entries[2] = replace(entries[2], event=replace(entries[2].event, seal="A1"))
+
+try:
+    verify(entries)
+except LogError as error:
+    print(error)
+```
+
+```text
+entry 3: its contents don't match its hash
+```
+
+**What it can't show on its own:** somebody who can write to the whole log can work out every hash again, or cut entries off the end. So keep a copy of `log.head` where they can't reach it, like a printed report. `verify(entries, seen=...)` then catches both, up to the moment that the copy was made.
+
+The log shows that something changed. It doesn't stop the change, and it doesn't say who made it.
+
 ## Roadmap
 
 - [x] Custody events and rules
-- [ ] A log that shows if an old entry was changed
+- [x] A log that shows if an old entry was changed
 - [ ] Storage on disk and a command line
 - [ ] Holding times: warn before a sample is too old to test
 - [ ] Test results with their limits

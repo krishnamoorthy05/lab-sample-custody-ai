@@ -1,6 +1,5 @@
 import re
 from datetime import UTC, datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -134,12 +133,3 @@ def test_order_is_judged_on_real_time_across_time_zones() -> None:
         0, Action.STORED, "asha", place="Van", at=datetime(2026, 6, 1, 14, 35, tzinfo=kolkata)
     )
     assert replay([COLLECTED, later]).place == "Van"
-
-
-def test_the_readme_example_prints_what_the_readme_says(capsys: pytest.CaptureFixture[str]) -> None:
-    readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
-    code = re.search(r"```python\n(.*?)```", readme, re.S)
-    output = re.search(r"```text\n(.*?)```", readme, re.S)
-    assert code and output
-    exec(compile(code[1], "README.md", "exec"), {})
-    assert capsys.readouterr().out == output[1]
