@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 
 class Action(StrEnum):
@@ -68,3 +69,43 @@ class Event:
         allowed = required | _OPTIONAL.get(self.action, frozenset()) | {"note"}
         if extra := given - allowed:
             raise ValueError(f"{self.action} does not take: {', '.join(sorted(extra))}")
+
+    def as_dict(self) -> dict[str, Any]:
+        """The event in plain JSON types. The log's hashes are made from this."""
+        return {
+            "sample_id": self.sample_id,
+            "action": self.action.value,
+            "at": self.at.isoformat(),
+            "by": self.by,
+            "to": self.to,
+            "place": self.place,
+            "seal": self.seal,
+            "damaged": self.damaged,
+            "note": self.note,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> Event:
+        """Read back what ``as_dict`` wrote. Anything else raises ``ValueError``."""
+        if not isinstance(data, dict) or data.keys() != _KINDS.keys():
+            raise ValueError("an event has the wrong fields")
+        for name, kind in _KINDS.items():
+            if not isinstance(data[name], kind):
+                raise ValueError(f"{name} holds the wrong kind of value: {data[name]!r}")
+        return cls(
+            **{**data, "action": Action(data["action"]), "at": datetime.fromisoformat(data["at"])}
+        )
+
+
+_TEXT, _TEXT_OR_NONE = (str,), (str, type(None))
+_KINDS: dict[str, tuple[type, ...]] = {
+    "sample_id": _TEXT,
+    "action": _TEXT,
+    "at": _TEXT,
+    "by": _TEXT,
+    "to": _TEXT_OR_NONE,
+    "place": _TEXT_OR_NONE,
+    "seal": _TEXT_OR_NONE,
+    "damaged": (bool,),
+    "note": _TEXT_OR_NONE,
+}

@@ -50,19 +50,7 @@ class Entry:
 def _digest(number: int, previous: str, event: Event) -> str:
     # JSON with fixed key order and spacing gives the same bytes on every machine,
     # and its quoting keeps "ab" + "c" apart from "a" + "bc".
-    contents = {
-        "number": number,
-        "previous": previous,
-        "sample_id": event.sample_id,
-        "action": event.action.value,
-        "at": event.at.isoformat(),
-        "by": event.by,
-        "to": event.to,
-        "place": event.place,
-        "seal": event.seal,
-        "damaged": event.damaged,
-        "note": event.note,
-    }
+    contents = {"number": number, "previous": previous, **event.as_dict()}
     text = json.dumps(contents, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("ascii")).hexdigest()
 
@@ -117,6 +105,11 @@ class Log:
         self._samples[event.sample_id] = state
         self._entries.append(entry)
         return entry
+
+    @property
+    def samples(self) -> dict[str, Custody]:
+        """Where every sample stands now, in the order they were collected."""
+        return dict(self._samples)
 
     def sample(self, sample_id: str) -> Custody:
         """Where one sample stands now. Raises ``KeyError`` for an unknown ID."""
