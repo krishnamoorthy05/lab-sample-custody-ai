@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -26,7 +27,9 @@ RECEIVED = step(3, Action.RECEIVED, "ben", seal="B7", damaged=True, note="lid cr
 
 @pytest.fixture
 def store(tmp_path: Path) -> Iterator[Store]:
-    store = Store.create(tmp_path / "lab #1?.db")  # characters that mean something in a URI
+    # Characters that mean something in a URI. Windows doesn't allow "?" in a file name.
+    name = "lab #1 50%41.db" if sys.platform == "win32" else "lab #1? 50%41.db"
+    store = Store.create(tmp_path / name)
     for event in (COLLECTED, RELEASED, RECEIVED):
         store.record(event)
     yield store
