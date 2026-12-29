@@ -1,0 +1,165 @@
+"""The ``custody`` command."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+
+from custody.events import Action, Event
+from custody.log import LogError
+from custody.rules import Custody, CustodyError, Status
+from custody.store import Store, StoreError
+
+_COMMANDS: dict[str, tuple[Action, str]] = {
+    "collect": (Action.COLLECTED, "a sample was taken and sealed"),
+    "release": (Action.RELEASED, "the holder handed it over or sent it"),
+    "receive": (Action.RECEIVED, "somebody took it in"),
+    "store": (Action.STORED, "the holder put it somewhere"),
+    "open": (Action.OPENED, "the holder broke the seal"),
+    "seal": (Action.SEALED, "the holder put a new seal on"),
+    "dispose": (Action.DISPOSED, "the holder got rid of it"),
+}
+_CLOCK_DRIFT = timedelta(minutes=5)
+
+
+def _time(text: str) -> datetime:
+    try:
+        at = datetime.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"can't read {text!r} as a time") from None
+    if at.utcoffset() is None:
+        raise argparse.ArgumentTypeError("add the time zone, like 2026-06-01T09:00+05:30")
+    # A wrong year would block every later event, because time can't go back.
+    if at > datetime.now(UTC) + _CLOCK_DRIFT:
+        raise argparse.ArgumentTypeError(f"{text} is in the future")
+    return at
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="custody", description="Keep the chain of custody of lab samples."
+    )
+    parser.add_argument("--log", default="custody.db", help="the log file (default: %(default)s)")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    commands.add_parser("init", help="start a new log")
+
+    for name, (action, text) in _COMMANDS.items():
+        command = commands.add_parser(name, help=text, description=f"Record that {text}.")
+        command.add_argument("sample")
+        command.add_argument("--by", required=True, help="who did it")
+        command.add_argument("--at", type=_time, help="when, with a time zone (default: now)")
+        if action is Action.RELEASED:
+            command.add_argument("--to", required=True, help="who should receive it")
+        if action in (Action.COLLECTED, Action.RECEIVED, Action.STORED):
+            command.add_argument("--place", required=action is not Action.RECEIVED)
+        if action in (Action.COLLECTED, Action.SEALED):
+            command.add_argument("--seal", required=True, help="the number on the seal")
+        if action is Action.RECEIVED:
+            # Asked for either way, so a forgotten option isn't taken for a missing seal.
+            seal = command.add_mutually_exclusive_group(required=True)
+            seal.add_argument("--seal", help="the number read off the container")
+            seal.add_argument("--no-seal", action="store_true", help="it came without a seal")
+            command.add_argument("--damaged", action="store_true")
+        command.add_argument("--note", required=action in (Action.OPENED, Action.DISPOSED))
+
+    status = commands.add_parser("status", help="where each sample is now")
+    status.add_argument("sample", nargs="?")
+    history = commands.add_parser("history", help="everything that happened to a sample")
+    history.add_argument("sample")
+    verify = commands.add_parser("verify", help="check that no old entry was changed")
+    verify.add_argument("--seen", metavar="HASH", help="a last hash that you noted earlier")
+    return parser
+
+
+def _describe(event: Event) -> str:
+    text = f"{event.action} by {event.by}"
+    if event.to:
+        text += f" to {event.to}"
+    if event.place:
+        text += f" at {event.place}"
+    if event.seal:
+        text += f", seal {event.seal}"
+    if event.damaged:
+        text += ", damaged"
+    if event.note:
+        text += f" ({event.note})"
+    return text
+
+
+def _where(sample: Custody) -> str:
+    match sample.status:
+        case Status.IN_TRANSIT:
+            text = f"{sample.sample_id} is on its way to {sample.expected_receiver}"
+        case Status.DISPOSED:
+            text = f"{sample.sample_id} was disposed of"
+        case _:
+            place = f" at {sample.place}" if sample.place else ""
+            text = f"{sample.sample_id} is held by {sample.holder}{place}"
+    if sample.findings:
+        text += f" ({len(sample.findings)} to check)"
+    return text
+
+
+def _run(args: argparse.Namespace) -> None:
+    if args.command == "init":
+        Store.create(args.log)
+        print(f"Started a new log in {args.log}")
+        return
+
+    store = Store(args.log)
+    if args.command in _COMMANDS:
+        given = vars(args)
+        event = Event(
+            sample_id=args.sample,
+            action=_COMMANDS[args.command][0],
+            at=args.at or datetime.now().astimezone().replace(microsecond=0),
+            by=args.by,
+            to=given.get("to"),
+            place=given.get("place"),
+            seal=given.get("seal"),
+            damaged=given.get("damaged", False),
+            note=args.note,
+        )
+        done = store.record(event)
+        print(f"Entry {done.entry.number}: {event.sample_id} {_describe(event)}")
+        for finding in done.findings:
+            print(f"To check: {finding.kind}, {finding.detail}")
+        return
+
+    if args.command == "verify":
+        log = store.load(seen=args.seen)
+        against = " and match the hash you noted" if args.seen else ""
+        print(f"{len(log.entries)} entries checked: they follow from each other{against}")
+        print(f"Last hash: {log.head}")
+        return
+
+    log = store.load()
+    if args.sample is not None and args.sample not in log.samples:
+        raise StoreError(f"there is no sample {args.sample} in {args.log}")
+    if args.command == "history":
+        for entry in log.entries:
+            if entry.event.sample_id == args.sample:
+                at = entry.event.at.isoformat(sep=" ", timespec="minutes")
+                print(f"{entry.number:>4}  {at}  {_describe(entry.event)}")
+        for finding in log.sample(args.sample).findings:
+            print(f"To check: {finding.kind}, {finding.detail}")
+        return
+
+    for sample in log.samples.values():
+        if args.sample in (None, sample.sample_id):
+            print(_where(sample))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        _run(args)
+    except LogError as error:
+        print(f"This log can't be trusted. {error}", file=sys.stderr)
+        return 1
+    except (CustodyError, StoreError, ValueError) as error:
+        print(f"Not done: {error}", file=sys.stderr)
+        return 1
+    return 0

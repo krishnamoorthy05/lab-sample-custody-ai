@@ -5,7 +5,7 @@ lab sample tracking on FileMaker, with AI checks on results and Teams approvals
 
 A test result is only worth something if you can show whose hands the sample passed through. This project keeps that record and checks it at every step.
 
-**It is being built in small steps.** The custody rules and the log work today. FileMaker, the AI checks and Teams are still to come, and the [roadmap](#roadmap) shows where it stands. All data here is made up.
+**It is being built in small steps.** The custody rules, the log and the `custody` command work today. FileMaker, the AI checks and Teams are still to come, and the [roadmap](#roadmap) shows where it stands. All data here is made up.
 
 ## What works now
 
@@ -90,11 +90,42 @@ entry 3: its contents don't match its hash
 
 The log shows that something changed. It doesn't stop the change, and it doesn't say who made it.
 
+## From the command line
+
+The `custody` command keeps the log in one SQLite file, `custody.db` unless you name another with `--log`.
+
+```console
+$ custody init
+Started a new log in custody.db
+$ custody collect S-1 --by asha --place "Tank 4" --seal A1 --at 2026-06-01T09:00Z
+Entry 1: S-1 collected by asha at Tank 4, seal A1
+$ custody release S-1 --by asha --to ben --at 2026-06-01T10:00Z
+Entry 2: S-1 released by asha to ben
+$ custody receive S-1 --by ben --place "Lab desk" --seal B7 --at 2026-06-01T12:30Z
+Entry 3: S-1 received by ben at Lab desk, seal B7
+To check: seal mismatch, expected seal A1, found B7
+$ custody status
+S-1 is held by ben at Lab desk (1 to check)
+$ custody verify
+3 entries checked: they follow from each other
+Last hash: 0dffc8f4b69cf38b30d5f20403872ae37013758b25ea2275140be8e193dfa01b
+```
+
+Leave out `--at` and the time is now. `custody --help` lists the other commands, and `custody history S-1` shows everything that happened to one sample.
+
+A few things it is careful about:
+
+- **Two people at once:** each entry is checked and added in one database transaction, so two people can't both write the same next entry.
+- **Typing mistakes:** a wrong file name is an error and not a new, empty log. A time in the future is refused, because every later step would then look too early.
+- **Missing seals:** `receive` wants either `--seal` or `--no-seal`, so a forgotten option doesn't end up on record as a missing seal.
+
+It doesn't check who is typing. `--by` is taken at its word, so anyone who can write to the file can record a step in another person's name.
+
 ## Roadmap
 
 - [x] Custody events and rules
 - [x] A log that shows if an old entry was changed
-- [ ] Storage on disk and a command line
+- [x] Storage on disk and a command line
 - [ ] Holding times: warn before a sample is too old to test
 - [ ] Test results with their limits
 - [ ] FileMaker Data API client
