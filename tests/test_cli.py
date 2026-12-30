@@ -27,10 +27,10 @@ def start() -> None:
 
 
 def test_the_readme_session_prints_what_the_readme_says(capsys: Capture) -> None:
-    session = re.search(r"```console\n(.*?)```", README.read_text(encoding="utf-8"), re.S)
-    assert session
-    steps = re.findall(r"\$ custody (.*)\n((?:(?!\$ ).*\n)*)", session[1])
-    assert len(steps) > 4
+    blocks = re.findall(r"```console\n(.*?)```", README.read_text(encoding="utf-8"), re.S)
+    assert len(blocks) == 2
+    steps = re.findall(r"\$ custody (.*)\n((?:(?!\$ ).*\n)*)", "".join(blocks))
+    assert len(steps) == sum(block.count("$ ") for block in blocks)
     for command, expected in steps:
         assert run(command) == 0
         assert capsys.readouterr().out == expected
@@ -136,3 +136,28 @@ def test_a_receipt_must_say_something_about_the_seal(capsys: Capture) -> None:
     with pytest.raises(SystemExit):
         run("receive S-1 --by ben")
     assert "--seal --no-seal is required" in capsys.readouterr().err
+
+
+def test_due_lists_what_is_late_soon_and_waiting(capsys: Capture) -> None:
+    start()
+    run("request S-1 --test ash --no-limit --by mira --at 2026-06-01T10:00Z")
+    run("request S-1 --test water --within 28d --by mira --at 2026-06-01T10:00Z")
+    run("request S-1 --test density --within 90min --by mira --at 2026-06-01T10:00Z")
+    run("request S-1 --test sulphur --within 3h --by mira --at 2026-06-01T10:00Z")
+    capsys.readouterr()
+    assert run("due --at 2026-06-01T11:30Z") == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "late     S-1  density, 1 h over",
+        "soon     S-1  sulphur, 30 min left",
+        "waiting  S-1  water, 27 d 21 h left",
+        "waiting  S-1  ash",
+    ]
+    assert run("due") == 0
+    assert "late     S-1  water" in capsys.readouterr().out
+
+
+def test_a_holding_time_that_can_not_be_read_is_refused(capsys: Capture) -> None:
+    start()
+    with pytest.raises(SystemExit):
+        run("request S-1 --test ash --within 5w --by mira")
+    assert "write it like 30min, 24h or 28d" in capsys.readouterr().err

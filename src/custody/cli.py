@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
+from custody.due import waiting
 from custody.events import Action, Event
 from custody.log import LogError
-from custody.rules import Custody, CustodyError, Status
+from custody.rules import Custody, CustodyError, Status, describe_length
 from custody.store import Store, StoreError
 
 _COMMANDS: dict[str, tuple[Action, str]] = {
@@ -20,6 +22,8 @@ _COMMANDS: dict[str, tuple[Action, str]] = {
     "open": (Action.OPENED, "the holder broke the seal"),
     "seal": (Action.SEALED, "the holder put a new seal on"),
     "dispose": (Action.DISPOSED, "the holder got rid of it"),
+    "request": (Action.REQUESTED, "somebody asked for a test"),
+    "test": (Action.TESTED, "the holder did a test that was asked for"),
 }
 _CLOCK_DRIFT = timedelta(minutes=5)
 
@@ -35,6 +39,13 @@ def _time(text: str) -> datetime:
     if at > datetime.now(UTC) + _CLOCK_DRIFT:
         raise argparse.ArgumentTypeError(f"{text} is in the future")
     return at
+
+
+def _minutes(text: str) -> int:
+    match = re.fullmatch(r"(\d{1,6})\s*(min|h|d)", text)
+    if match is None:
+        raise argparse.ArgumentTypeError(f"can't read {text!r}; write it like 30min, 24h or 28d")
+    return int(match[1]) * {"min": 1, "h": 60, "d": 24 * 60}[match[2]]
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -62,12 +73,25 @@ def _parser() -> argparse.ArgumentParser:
             seal.add_argument("--seal", help="the number read off the container")
             seal.add_argument("--no-seal", action="store_true", help="it came without a seal")
             command.add_argument("--damaged", action="store_true")
+        if action in (Action.REQUESTED, Action.TESTED):
+            command.add_argument("--test", required=True, help="the name of the test")
+        if action is Action.REQUESTED:
+            limit = command.add_mutually_exclusive_group(required=True)
+            limit.add_argument(
+                "--within",
+                type=_minutes,
+                metavar="TIME",
+                help="holding time from collection, like 30min, 24h or 28d",
+            )
+            limit.add_argument("--no-limit", action="store_true", help="it can wait")
         command.add_argument("--note", required=action in (Action.OPENED, Action.DISPOSED))
 
     status = commands.add_parser("status", help="where each sample is now")
     status.add_argument("sample", nargs="?")
     history = commands.add_parser("history", help="everything that happened to a sample")
     history.add_argument("sample")
+    due = commands.add_parser("due", help="tests still to do, most urgent first")
+    due.add_argument("--at", type=_time, help="look from this time instead of now")
     verify = commands.add_parser("verify", help="check that no old entry was changed")
     verify.add_argument("--seen", metavar="HASH", help="a last hash that you noted earlier")
     return parser
@@ -75,6 +99,10 @@ def _parser() -> argparse.ArgumentParser:
 
 def _describe(event: Event) -> str:
     text = f"{event.action} by {event.by}"
+    if event.test:
+        text = f"{event.test} {text}"
+    if event.within_minutes:
+        text += f", within {describe_length(timedelta(minutes=event.within_minutes))}"
     if event.to:
         text += f" to {event.to}"
     if event.place:
@@ -121,6 +149,8 @@ def _run(args: argparse.Namespace) -> None:
             seal=given.get("seal"),
             damaged=given.get("damaged", False),
             note=args.note,
+            test=given.get("test"),
+            within_minutes=given.get("within"),
         )
         done = store.record(event)
         print(f"Entry {done.entry.number}: {event.sample_id} {_describe(event)}")
@@ -136,6 +166,16 @@ def _run(args: argparse.Namespace) -> None:
         return
 
     log = store.load()
+    if args.command == "due":
+        now = args.at or datetime.now(UTC)
+        for item in waiting(log.samples.values(), now):
+            text = f"{item.urgency:<7}  {item.sample.sample_id}  {item.test}"
+            if item.due is not None:
+                left = describe_length(abs(item.due - now))
+                text += f", {left} {'over' if item.due < now else 'left'}"
+            print(text)
+        return
+
     if args.sample is not None and args.sample not in log.samples:
         raise StoreError(f"there is no sample {args.sample} in {args.log}")
     if args.command == "history":

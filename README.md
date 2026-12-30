@@ -5,7 +5,7 @@ lab sample tracking on FileMaker, with AI checks on results and Teams approvals
 
 A test result is only worth something if you can show whose hands the sample passed through. This project keeps that record and checks it at every step.
 
-**It is being built in small steps.** The custody rules, the log and the `custody` command work today. FileMaker, the AI checks and Teams are still to come, and the [roadmap](#roadmap) shows where it stands. All data here is made up.
+**It is being built in small steps.** The custody rules, the log, the `custody` command and the holding times work today. FileMaker, the AI checks and Teams are still to come, and the [roadmap](#roadmap) shows where it stands. All data here is made up.
 
 ## What works now
 
@@ -121,12 +121,35 @@ A few things it is careful about:
 
 It doesn't check who is typing. `--by` is taken at its word, so anyone who can write to the file can record a step in another person's name.
 
+## Holding times
+
+Many tests only count if they are done soon enough after the sample was taken. So a test is asked for together with its limit, and `custody due` shows what is running out. This goes on from the session above, with a made-up limit of 24 hours:
+
+```console
+$ custody request S-1 --test sulphur --within 24h --by mira --at 2026-06-01T13:00Z
+Entry 4: S-1 sulphur requested by mira, within 1 d
+$ custody due --at 2026-06-02T07:00Z
+soon     S-1  sulphur, 2 h left
+$ custody open S-1 --by ben --note "for sulphur" --at 2026-06-02T10:25Z
+Entry 5: S-1 opened by ben (for sulphur)
+$ custody test S-1 --test sulphur --by ben --at 2026-06-02T10:30Z
+Entry 6: S-1 sulphur tested by ben
+To check: too old, sulphur was tested 1 h 30 min after its limit
+```
+
+- **The clock starts when the sample is collected**, not when the test is asked for or the sample arrives.
+- **The limit is part of the log.** If the lab changes its limits later, old samples are still judged by the limit that they were given.
+- **"Soon" means the last quarter** of the holding time. A fixed number of hours would warn all day about a 24-hour test and too late to plan for a 28-day one.
+- **A late test is recorded and flagged**, like any other bad event.
+
+The tool has no list of real limits. Take each one from the test method that your lab follows.
+
 ## Roadmap
 
 - [x] Custody events and rules
 - [x] A log that shows if an old entry was changed
 - [x] Storage on disk and a command line
-- [ ] Holding times: warn before a sample is too old to test
+- [x] Holding times: warn before a sample is too old to test
 - [ ] Test results with their limits
 - [ ] FileMaker Data API client
 - [ ] Samples and events kept in FileMaker
