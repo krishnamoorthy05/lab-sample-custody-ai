@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any
 
@@ -54,8 +54,12 @@ class Event:
     note: str | None = None
 
     def __post_init__(self) -> None:
-        if self.at.utcoffset() is None:
+        offset = self.at.utcoffset()
+        if offset is None:
             raise ValueError("the time of an event needs a time zone")
+        # Keep the offset and drop the zone's rules. Python compares two times in the
+        # same zone by the clock on the wall, which runs twice through one hour a year.
+        object.__setattr__(self, "at", self.at.replace(tzinfo=timezone(offset), fold=0))
         for name in ("sample_id", "by", "to", "place", "seal", "note"):
             value = getattr(self, name)
             if value is not None and (not value or value != value.strip()):

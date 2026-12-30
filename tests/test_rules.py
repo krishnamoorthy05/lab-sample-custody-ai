@@ -1,5 +1,5 @@
 import re
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import Any
 
 import pytest
@@ -133,3 +133,30 @@ def test_order_is_judged_on_real_time_across_time_zones() -> None:
         0, Action.STORED, "asha", place="Van", at=datetime(2026, 6, 1, 14, 35, tzinfo=kolkata)
     )
     assert replay([COLLECTED, later]).place == "Van"
+
+
+def test_the_hour_that_a_clock_change_repeats_is_kept_in_order() -> None:
+    class Berlin(tzinfo):  # stands in for a real zone, which Windows may not have installed
+        def utcoffset(self, at: datetime | None) -> timedelta:
+            assert at is not None
+            return timedelta(hours=1 if at.fold else 2)
+
+        def dst(self, at: datetime | None) -> timedelta:
+            return timedelta(0)
+
+        def tzname(self, at: datetime | None) -> str:
+            return "Berlin"
+
+    # On 25 October 2026 the clock goes from 03:00 back to 02:00.
+    berlin = Berlin()
+    first = datetime(2026, 10, 25, 2, 50, tzinfo=berlin)
+    second = datetime(2026, 10, 25, 2, 10, tzinfo=berlin, fold=1)  # 20 minutes later
+    history = [
+        step(0, Action.COLLECTED, "asha", place="Tank 4", seal="A1", at=first),
+        step(0, Action.STORED, "asha", place="Van", at=second),
+    ]
+    assert replay(history).updated_at.isoformat() == "2026-10-25T02:10:00+01:00"
+    with pytest.raises(CustodyError, match="earlier than the last"):
+        replay(
+            [history[0], step(0, Action.STORED, "asha", place="Van", at=first.replace(minute=40))]
+        )
