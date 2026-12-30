@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 
 from custody.events import Action, Event
@@ -33,6 +33,7 @@ class FindingKind(StrEnum):
     SEAL_MISSING = "seal missing"
     DAMAGED = "damaged"
     WRONG_RECEIVER = "wrong receiver"
+    TOO_OLD = "too old"
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +47,16 @@ class Finding:
 
 
 @dataclass(frozen=True, slots=True)
+class Request:
+    """A test that somebody wants done on a sample."""
+
+    test: str
+    due: datetime | None
+    """The end of the holding time, or None for a test without one."""
+    tested_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Custody:
     """Where a sample stands after its last event. Each event gives a new one."""
 
@@ -56,8 +67,10 @@ class Custody:
     place: str | None
     seal: str | None
     seals_used: frozenset[str]
+    collected_at: datetime
     updated_at: datetime
     findings: tuple[Finding, ...] = ()
+    requests: tuple[Request, ...] = ()
 
     @classmethod
     def begin(cls, event: Event) -> Custody:
@@ -72,6 +85,7 @@ class Custody:
             place=event.place,
             seal=event.seal,
             seals_used=frozenset({event.seal}),
+            collected_at=event.at,
             updated_at=event.at,
         )
 
@@ -79,12 +93,14 @@ class Custody:
         """Return the state after ``event``, or raise ``CustodyError``."""
         if event.sample_id != self.sample_id:
             raise CustodyError(f"event is for {event.sample_id}, not {self.sample_id}")
-        if event.at < self.updated_at:
-            raise CustodyError("event is earlier than the last one on record")
         if self.status is Status.DISPOSED:
             raise CustodyError("the sample was disposed of")
         if event.action is Action.COLLECTED:
             raise CustodyError("the sample was already collected")
+        if event.action is Action.REQUESTED:
+            return self._request(event)
+        if event.at < self.updated_at:
+            raise CustodyError("event is earlier than the last one on record")
         if event.action is Action.RECEIVED:
             return self._receive(event)
         if self.status is Status.IN_TRANSIT:
@@ -121,8 +137,40 @@ class Custody:
                 if event.seal in self.seals_used:
                     raise CustodyError(f"seal {event.seal} was used on this sample before")
                 return replace(now, seal=event.seal, seals_used=self.seals_used | {event.seal})
+            case Action.TESTED:
+                return now._test(event)
             case _:  # DISPOSED is all that is left
                 return replace(now, status=Status.DISPOSED, holder=None, place=None)
+
+    def _request(self, event: Event) -> Custody:
+        # Paperwork from the office, not a step in the sample's journey. Anyone can send
+        # it at any time, so it says nothing about the holder and doesn't move updated_at.
+        assert event.test is not None
+        if event.at < self.collected_at:
+            raise CustodyError("the sample was collected after that time")
+        if any(r.test == event.test and r.tested_at is None for r in self.requests):
+            raise CustodyError(f"{event.test} is already waiting to be done")
+        due = None
+        if event.within_minutes is not None:
+            due = self.collected_at + timedelta(minutes=event.within_minutes)
+        return replace(self, requests=(*self.requests, Request(event.test, due)))
+
+    def _test(self, event: Event) -> Custody:
+        if self.seal is not None:
+            raise CustodyError(f"the container is still closed with seal {self.seal}")
+        asked = [r.test == event.test and r.tested_at is None for r in self.requests]
+        if True not in asked:
+            raise CustodyError(f"nobody has asked for {event.test}; record the request first")
+        place = asked.index(True)
+        request = self.requests[place]
+        findings = self.findings
+        if request.due is not None and event.at > request.due:
+            late = describe_length(event.at - request.due)
+            detail = f"{request.test} was tested {late} after its limit"
+            findings += (Finding(FindingKind.TOO_OLD, event.at, event.by, detail),)
+        done = replace(request, tested_at=event.at)
+        requests = (*self.requests[:place], done, *self.requests[place + 1 :])
+        return replace(self, requests=requests, findings=findings)
 
     def _receive(self, event: Event) -> Custody:
         if self.status is not Status.IN_TRANSIT:
@@ -154,6 +202,15 @@ class Custody:
             updated_at=event.at,
             findings=(*self.findings, *found),
         )
+
+
+def describe_length(length: timedelta) -> str:
+    """A length of time in its two largest units, such as "2 d 4 h", rounded down."""
+    minutes = int(length.total_seconds() // 60)
+    parts = [(minutes // 1440, "d"), (minutes // 60 % 24, "h"), (minutes % 60, "min")]
+    while len(parts) > 1 and parts[0][0] == 0:
+        parts.pop(0)
+    return " ".join(f"{n} {unit}" for n, unit in parts[:2] if n) or "less than 1 min"
 
 
 def replay(events: Iterable[Event]) -> Custody:

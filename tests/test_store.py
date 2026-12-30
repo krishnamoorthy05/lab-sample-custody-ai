@@ -24,6 +24,8 @@ COLLECTED = step(0, Action.COLLECTED, "asha", place="Réservoir 4", seal="A1")
 RELEASED = step(1, Action.RELEASED, "asha", to="ben")
 RECEIVED = step(3, Action.RECEIVED, "ben", seal="B7", damaged=True, note="lid cracked")
 
+REQUESTED = step(2, Action.REQUESTED, "mira", test="sulphur", within_minutes=60)
+
 
 @pytest.fixture
 def store(tmp_path: Path) -> Iterator[Store]:
@@ -116,6 +118,8 @@ def test_a_row_deleted_from_the_file_shows(store: Store) -> None:
         json.dumps({**RELEASED.as_dict(), "action": "lost"}),
         json.dumps({**RELEASED.as_dict(), "at": "yesterday"}),
         json.dumps({**RELEASED.as_dict(), "extra": None}),
+        json.dumps({**RELEASED.as_dict(), "test": None}),
+        json.dumps({**REQUESTED.as_dict(), "within_minutes": True}),
     ],
 )
 def test_a_row_that_makes_no_sense_is_named(store: Store, text: str) -> None:
@@ -154,6 +158,19 @@ def test_other_files_are_not_taken_for_a_log(tmp_path: Path) -> None:
 
 
 def test_a_log_from_a_newer_version_is_refused(store: Store) -> None:
-    edit(store, "PRAGMA user_version = 2")
-    with pytest.raises(StoreError, match="log version 2"):
+    edit(store, "PRAGMA user_version = 3")
+    with pytest.raises(StoreError, match="log version 3"):
         store.load()
+
+
+def test_a_version_1_log_opens_and_is_marked_when_something_is_added(store: Store) -> None:
+    def version() -> int:
+        with closing(sqlite3.connect(store.path)) as db:
+            return int(db.execute("PRAGMA user_version").fetchone()[0])
+
+    edit(store, "PRAGMA user_version = 1")
+    assert len(store.load().entries) == 3
+    assert version() == 1
+    store.record(REQUESTED)
+    assert version() == 2
+    assert store.load().entries[-1].event == REQUESTED

@@ -20,7 +20,10 @@ from custody.rules import Custody, Finding
 
 # Marks the file as ours, so another program's database isn't taken for a log.
 _APPLICATION_ID = 0x43535459  # "CSTY"
-_VERSION = 1
+# Version 2 added test requests. It reads version 1 as it is, and the first write marks
+# the file as 2, so an older copy of this tool says so instead of calling it damaged.
+_VERSION = 2
+_READABLE = (1, 2)
 
 
 class StoreError(Exception):
@@ -78,6 +81,7 @@ class Store:
                 "INSERT INTO entries (number, previous, hash, event) VALUES (?, ?, ?, ?)",
                 (entry.number, entry.previous, entry.hash, json.dumps(event.as_dict())),
             )
+            db.execute(f"PRAGMA user_version = {_VERSION}")
             db.execute("COMMIT")
         after = log.sample(event.sample_id)
         known = len(before.findings) if before else 0
@@ -91,8 +95,8 @@ class Store:
             if db.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION_ID:
                 raise StoreError(f"{self.path} is not a custody log")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version != _VERSION:
-                raise StoreError(f"{self.path} has log version {version}, not {_VERSION}")
+            if version not in _READABLE:
+                raise StoreError(f"{self.path} has log version {version}, newer than {_VERSION}")
             yield db
 
     @contextmanager
