@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 
 from custody.events import Action, Event
+from custody.results import Verdict, describe_limits, judge, with_unit
 
 
 class CustodyError(ValueError):
@@ -34,6 +35,9 @@ class FindingKind(StrEnum):
     DAMAGED = "damaged"
     WRONG_RECEIVER = "wrong receiver"
     TOO_OLD = "too old"
+    OUTSIDE_LIMITS = "outside limits"
+    UNCLEAR = "can't be judged"
+    RESULT_CHANGED = "result changed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,13 +51,26 @@ class Finding:
 
 
 @dataclass(frozen=True, slots=True)
+class Result:
+    value: str
+    unit: str | None
+    at: datetime
+    by: str
+    verdict: Verdict
+
+
+@dataclass(frozen=True, slots=True)
 class Request:
     """A test that somebody wants done on a sample."""
 
     test: str
     due: datetime | None
     """The end of the holding time, or None for a test without one."""
+    unit: str | None = None
+    at_least: str | None = None
+    at_most: str | None = None
     tested_at: datetime | None = None
+    result: Result | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +110,8 @@ class Custody:
         """Return the state after ``event``, or raise ``CustodyError``."""
         if event.sample_id != self.sample_id:
             raise CustodyError(f"event is for {event.sample_id}, not {self.sample_id}")
+        if event.action is Action.REPORTED:
+            return self._report(event)
         if self.status is Status.DISPOSED:
             raise CustodyError("the sample was disposed of")
         if event.action is Action.COLLECTED:
@@ -153,7 +172,8 @@ class Custody:
         due = None
         if event.within_minutes is not None:
             due = self.collected_at + timedelta(minutes=event.within_minutes)
-        return replace(self, requests=(*self.requests, Request(event.test, due)))
+        request = Request(event.test, due, event.unit, event.at_least, event.at_most)
+        return replace(self, requests=(*self.requests, request))
 
     def _test(self, event: Event) -> Custody:
         if self.seal is not None:
@@ -169,8 +189,60 @@ class Custody:
             detail = f"{request.test} was tested {late} after its limit"
             findings += (Finding(FindingKind.TOO_OLD, event.at, event.by, detail),)
         done = replace(request, tested_at=event.at)
-        requests = (*self.requests[:place], done, *self.requests[place + 1 :])
-        return replace(self, requests=requests, findings=findings)
+        return replace(self._with(place, done), findings=findings)
+
+    def _report(self, event: Event) -> Custody:
+        # Paperwork again. The sample may have moved on or be gone by the time that the
+        # result is worked out, so this asks nothing about the holder.
+        assert event.test is not None and event.value is not None
+        tested = [
+            place
+            for place, request in enumerate(self.requests)
+            if request.test == event.test and request.tested_at is not None
+        ]
+        if not tested:
+            raise CustodyError(f"{event.test} was not done on this sample")
+        # A test without a result comes first. When all have one, this corrects the latest.
+        open_places = [place for place in tested if self.requests[place].result is None]
+        place = open_places[0] if open_places else tested[-1]
+        request = self.requests[place]
+        old = request.result
+        since = old.at if old else request.tested_at
+        assert since is not None
+        if event.at < since:
+            before = "the result that it corrects" if old else "the test"
+            raise CustodyError(f"the result is earlier than {before}")
+        if request.unit is not None and event.unit != request.unit:
+            given = event.unit or "no unit"
+            raise CustodyError(
+                f"{event.test} was asked for in {request.unit}, but the result has {given}"
+            )
+        if old and event.note is None:
+            raise CustodyError(f"{event.test} already has a result; add a note to correct it")
+
+        value = with_unit(event.value, event.unit)
+        verdict = judge(event.value, request.at_least, request.at_most)
+        found: list[Finding] = []
+        if old:
+            detail = (
+                f"{event.test} was {with_unit(old.value, old.unit)}, now {value} ({event.note})"
+            )
+            found.append(Finding(FindingKind.RESULT_CHANGED, event.at, event.by, detail))
+        kinds = {
+            Verdict.OUTSIDE: FindingKind.OUTSIDE_LIMITS,
+            Verdict.UNCLEAR: FindingKind.UNCLEAR,
+        }
+        if verdict in kinds:
+            limits = describe_limits(request.at_least, request.at_most, request.unit)
+            detail = f"{event.test} is {value}, and the limit is {limits}"
+            found.append(Finding(kinds[verdict], event.at, event.by, detail))
+        result = Result(event.value, event.unit, event.at, event.by, verdict)
+        done = replace(request, result=result)
+        return replace(self._with(place, done), findings=(*self.findings, *found))
+
+    def _with(self, place: int, request: Request) -> Custody:
+        requests = (*self.requests[:place], request, *self.requests[place + 1 :])
+        return replace(self, requests=requests)
 
     def _receive(self, event: Event) -> Custody:
         if self.status is not Status.IN_TRANSIT:

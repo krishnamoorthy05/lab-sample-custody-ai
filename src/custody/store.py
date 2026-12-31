@@ -20,10 +20,11 @@ from custody.rules import Custody, Finding
 
 # Marks the file as ours, so another program's database isn't taken for a log.
 _APPLICATION_ID = 0x43535459  # "CSTY"
-# Version 2 added test requests. It reads version 1 as it is, and the first write marks
-# the file as 2, so an older copy of this tool says so instead of calling it damaged.
-_VERSION = 2
-_READABLE = (1, 2)
+# Version 2 added test requests and version 3 their results. Older files are read as they
+# are, and the first write marks the file with the new number, so an older copy of this
+# tool says so instead of calling it damaged.
+_VERSION = 3
+_READABLE = (1, 2, 3)
 
 
 class StoreError(Exception):

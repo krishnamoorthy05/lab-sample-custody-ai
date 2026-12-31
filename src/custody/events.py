@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any
 
+from custody.results import number, reported
+
 
 class Action(StrEnum):
     COLLECTED = "collected"
@@ -18,6 +20,7 @@ class Action(StrEnum):
     DISPOSED = "disposed"
     REQUESTED = "requested"
     TESTED = "tested"
+    REPORTED = "reported"
 
 
 # Fields that an action must carry. RECEIVED is the odd one out: its seal may be
@@ -32,10 +35,12 @@ _REQUIRED: dict[Action, frozenset[str]] = {
     Action.DISPOSED: frozenset({"note"}),
     Action.REQUESTED: frozenset({"test"}),
     Action.TESTED: frozenset({"test"}),
+    Action.REPORTED: frozenset({"test", "value"}),
 }
 _OPTIONAL: dict[Action, frozenset[str]] = {
     Action.RECEIVED: frozenset({"place", "seal", "damaged"}),
-    Action.REQUESTED: frozenset({"within_minutes"}),
+    Action.REQUESTED: frozenset({"within_minutes", "unit", "at_least", "at_most"}),
+    Action.REPORTED: frozenset({"unit"}),
 }
 
 _TEN_YEARS = 10 * 366 * 24 * 60  # in minutes
@@ -49,6 +54,8 @@ class Event:
     ``seal`` is the number read off the container at that moment, not the number
     that was expected. ``within_minutes`` is the holding time of a requested test,
     counted from collection. Without it the test can wait as long as it likes.
+    ``at_least`` and ``at_most`` are the limits for its result. Those two and ``value``
+    are text, so that a number keeps the digits it was written with.
     """
 
     sample_id: str
@@ -62,6 +69,10 @@ class Event:
     note: str | None = None
     test: str | None = None
     within_minutes: int | None = None
+    unit: str | None = None
+    at_least: str | None = None
+    at_most: str | None = None
+    value: str | None = None
 
     def __post_init__(self) -> None:
         offset = self.at.utcoffset()
@@ -70,13 +81,21 @@ class Event:
         # Keep the offset and drop the zone's rules. Python compares two times in the
         # same zone by the clock on the wall, which runs twice through one hour a year.
         object.__setattr__(self, "at", self.at.replace(tzinfo=timezone(offset), fold=0))
-        for name in ("sample_id", "by", "to", "place", "seal", "note", "test"):
+        for name in ("sample_id", "by", "to", "place", "seal", "note", "test", "unit"):
             value = getattr(self, name)
             if value is not None and (not value or value != value.strip()):
                 raise ValueError(f"{name} is blank or has spaces around it: {value!r}")
         if self.within_minutes is not None and not 0 < self.within_minutes <= _TEN_YEARS:
             raise ValueError("a holding time is between 1 minute and 10 years")
-        optional = ("to", "place", "seal", "note", "test", "within_minutes")
+        low = None if self.at_least is None else number(self.at_least)
+        high = None if self.at_most is None else number(self.at_most)
+        if low is not None and high is not None and low > high:
+            raise ValueError(f"no result can be over {low} and under {high}")
+        if (low is not None or high is not None) and self.unit is None:
+            raise ValueError("a limit needs a unit")
+        if self.value is not None:
+            reported(self.value)
+        optional = ("to", "place", "seal", "note", *_LATER_KINDS)
         given = {name for name in optional if getattr(self, name)}
         if self.damaged:
             given.add("damaged")
@@ -104,7 +123,7 @@ class Event:
             "damaged": self.damaged,
             "note": self.note,
         }
-        later = {"test": self.test, "within_minutes": self.within_minutes}
+        later = {name: getattr(self, name) for name in _LATER_KINDS}
         return data | {name: value for name, value in later.items() if value is not None}
 
     @classmethod
@@ -133,4 +152,11 @@ _KINDS: dict[str, tuple[type, ...]] = {
     "damaged": (bool,),
     "note": _TEXT_OR_NONE,
 }
-_LATER_KINDS: dict[str, tuple[type, ...]] = {"test": _TEXT, "within_minutes": (int,)}
+_LATER_KINDS: dict[str, tuple[type, ...]] = {
+    "test": _TEXT,
+    "within_minutes": (int,),
+    "unit": _TEXT,
+    "at_least": _TEXT,
+    "at_most": _TEXT,
+    "value": _TEXT,
+}
