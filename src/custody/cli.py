@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from custody.due import waiting
 from custody.events import Action, Event
 from custody.log import LogError
+from custody.results import describe_limits, with_unit
 from custody.rules import Custody, CustodyError, Status, describe_length
 from custody.store import Store, StoreError
 
@@ -24,6 +25,7 @@ _COMMANDS: dict[str, tuple[Action, str]] = {
     "dispose": (Action.DISPOSED, "the holder got rid of it"),
     "request": (Action.REQUESTED, "somebody asked for a test"),
     "test": (Action.TESTED, "the holder did a test that was asked for"),
+    "result": (Action.REPORTED, "the result of a test came in"),
 }
 _CLOCK_DRIFT = timedelta(minutes=5)
 
@@ -73,17 +75,27 @@ def _parser() -> argparse.ArgumentParser:
             seal.add_argument("--seal", help="the number read off the container")
             seal.add_argument("--no-seal", action="store_true", help="it came without a seal")
             command.add_argument("--damaged", action="store_true")
-        if action in (Action.REQUESTED, Action.TESTED):
+        if action in (Action.REQUESTED, Action.TESTED, Action.REPORTED):
             command.add_argument("--test", required=True, help="the name of the test")
         if action is Action.REQUESTED:
-            limit = command.add_mutually_exclusive_group(required=True)
-            limit.add_argument(
+            time = command.add_mutually_exclusive_group(required=True)
+            time.add_argument(
                 "--within",
                 type=_minutes,
                 metavar="TIME",
                 help="holding time from collection, like 30min, 24h or 28d",
             )
-            limit.add_argument("--no-limit", action="store_true", help="it can wait")
+            time.add_argument("--any-time", action="store_true", help="it has no holding time")
+            command.add_argument("--min", metavar="NUMBER", help="the lowest result that passes")
+            command.add_argument("--max", metavar="NUMBER", help="the highest result that passes")
+        if action is Action.REPORTED:
+            command.add_argument(
+                "--value",
+                required=True,
+                help='the number, or "<0.01" if it was too small to measure',
+            )
+        if action in (Action.REQUESTED, Action.REPORTED):
+            command.add_argument("--unit", help="the unit of the result and its limits")
         command.add_argument("--note", required=action in (Action.OPENED, Action.DISPOSED))
 
     status = commands.add_parser("status", help="where each sample is now")
@@ -92,6 +104,8 @@ def _parser() -> argparse.ArgumentParser:
     history.add_argument("sample")
     due = commands.add_parser("due", help="tests still to do, most urgent first")
     due.add_argument("--at", type=_time, help="look from this time instead of now")
+    results = commands.add_parser("results", help="the tests of a sample and what they gave")
+    results.add_argument("sample")
     verify = commands.add_parser("verify", help="check that no old entry was changed")
     verify.add_argument("--seen", metavar="HASH", help="a last hash that you noted earlier")
     return parser
@@ -103,6 +117,10 @@ def _describe(event: Event) -> str:
         text = f"{event.test} {text}"
     if event.within_minutes:
         text += f", within {describe_length(timedelta(minutes=event.within_minutes))}"
+    if limits := describe_limits(event.at_least, event.at_most, event.unit):
+        text += f", {limits}"
+    if event.value:
+        text += f": {with_unit(event.value, event.unit)}"
     if event.to:
         text += f" to {event.to}"
     if event.place:
@@ -151,6 +169,10 @@ def _run(args: argparse.Namespace) -> None:
             note=args.note,
             test=given.get("test"),
             within_minutes=given.get("within"),
+            unit=given.get("unit"),
+            at_least=given.get("min"),
+            at_most=given.get("max"),
+            value=given.get("value"),
         )
         done = store.record(event)
         print(f"Entry {done.entry.number}: {event.sample_id} {_describe(event)}")
@@ -160,8 +182,10 @@ def _run(args: argparse.Namespace) -> None:
 
     if args.command == "verify":
         log = store.load(seen=args.seen)
-        against = " and match the hash you noted" if args.seen else ""
-        print(f"{len(log.entries)} entries checked: they follow from each other{against}")
+        against = ", and the hash you noted is there" if args.seen else ""
+        count = len(log.entries)
+        entries = "1 entry" if count == 1 else f"{count} entries"
+        print(f"{entries} checked: every hash follows from the one before{against}")
         print(f"Last hash: {log.head}")
         return
 
@@ -178,6 +202,15 @@ def _run(args: argparse.Namespace) -> None:
 
     if args.sample is not None and args.sample not in log.samples:
         raise StoreError(f"there is no sample {args.sample} in {args.log}")
+    if args.command == "results":
+        for request in log.sample(args.sample).requests:
+            if request.result:
+                value = with_unit(request.result.value, request.result.unit)
+                print(f"{request.test}: {value}, {request.result.verdict}")
+            else:
+                print(f"{request.test}: {'no result yet' if request.tested_at else 'not done yet'}")
+        return
+
     if args.command == "history":
         for entry in log.entries:
             if entry.event.sample_id == args.sample:

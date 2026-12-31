@@ -5,7 +5,7 @@ lab sample tracking on FileMaker, with AI checks on results and Teams approvals
 
 A test result is only worth something if you can show whose hands the sample passed through. This project keeps that record and checks it at every step.
 
-**It is being built in small steps.** The custody rules, the log, the `custody` command and the holding times work today. FileMaker, the AI checks and Teams are still to come, and the [roadmap](#roadmap) shows where it stands. All data here is made up.
+**It is being built in small steps.** The custody rules, the log, the `custody` command, the holding times and the test results work today. FileMaker, the AI checks and Teams are still to come, and the [roadmap](#roadmap) shows where it stands. All data here is made up.
 
 ## What works now
 
@@ -107,7 +107,7 @@ To check: seal mismatch, expected seal A1, found B7
 $ custody status
 S-1 is held by ben at Lab desk (1 to check)
 $ custody verify
-3 entries checked: they follow from each other
+3 entries checked: every hash follows from the one before
 Last hash: 0dffc8f4b69cf38b30d5f20403872ae37013758b25ea2275140be8e193dfa01b
 ```
 
@@ -144,13 +144,40 @@ To check: too old, sulphur was tested 1 h 30 min after its limit
 
 The tool has no list of real limits. Take each one from the test method that your lab follows.
 
+## Test results
+
+A test can be asked for with a unit and limits, and its result is held against them. The session goes on, again with made-up limits:
+
+```console
+$ custody request S-1 --test density --any-time --unit kg/m3 --max 991.0 --by mira --at 2026-06-02T11:00Z
+Entry 7: S-1 density requested by mira, at most 991.0 kg/m3
+$ custody test S-1 --test density --by ben --at 2026-06-02T11:30Z
+Entry 8: S-1 density tested by ben
+$ custody result S-1 --test density --value 999.4 --unit kg/m3 --by ben --at 2026-06-02T12:00Z
+Entry 9: S-1 density reported by ben: 999.4 kg/m3
+To check: outside limits, density is 999.4 kg/m3, and the limit is at most 991.0 kg/m3
+$ custody result S-1 --test density --value 989.4 --unit kg/m3 --by ben --note "typing mistake" --at 2026-06-02T12:10Z
+Entry 10: S-1 density reported by ben: 989.4 kg/m3 (typing mistake)
+To check: result changed, density was 999.4 kg/m3, now 989.4 kg/m3 (typing mistake)
+$ custody results S-1
+sulphur: no result yet
+density: 989.4 kg/m3, within limits
+```
+
+- **A result can be corrected but not erased.** A second result needs a reason, both values stay in the log, and the change is flagged. A failed test that turns into a pass is exactly what somebody should look at.
+- **"<0.01" is a result too.** Labs write it when there was too little to measure. Against a maximum of 0.50 it passes, but "<1" could be on either side, so it is flagged as impossible to judge and not counted as a pass.
+- **Numbers keep their digits.** 0.50 stays 0.50, and a value right on the limit is within it.
+- **Units have to match.** A result in another unit is refused and not converted.
+
+A result can come in after the sample has moved on or been disposed of, because the paperwork often does. Only plain numbers work for now, so a result like "clear and bright" has no place yet.
+
 ## Roadmap
 
 - [x] Custody events and rules
 - [x] A log that shows if an old entry was changed
 - [x] Storage on disk and a command line
 - [x] Holding times: warn before a sample is too old to test
-- [ ] Test results with their limits
+- [x] Test results with their limits
 - [ ] FileMaker Data API client
 - [ ] Samples and events kept in FileMaker
 - [ ] Odd results spotted by statistics

@@ -28,7 +28,7 @@ def start() -> None:
 
 def test_the_readme_session_prints_what_the_readme_says(capsys: Capture) -> None:
     blocks = re.findall(r"```console\n(.*?)```", README.read_text(encoding="utf-8"), re.S)
-    assert len(blocks) == 2
+    assert len(blocks) == 3
     steps = re.findall(r"\$ custody (.*)\n((?:(?!\$ ).*\n)*)", "".join(blocks))
     assert len(steps) == sum(block.count("$ ") for block in blocks)
     for command, expected in steps:
@@ -110,7 +110,7 @@ def test_verify_against_a_hash_noted_earlier(capsys: Capture) -> None:
     run("store S-1 --by asha --place Van --at 2026-06-01T10:00Z")
     capsys.readouterr()
     assert run(f"verify --seen {noted}") == 0
-    assert "match the hash you noted" in capsys.readouterr().out
+    assert "the hash you noted is there" in capsys.readouterr().out
     assert run(f"verify --seen {'ab' * 32}") == 1
     assert capsys.readouterr().err.startswith("This log can't be trusted.")
 
@@ -140,7 +140,7 @@ def test_a_receipt_must_say_something_about_the_seal(capsys: Capture) -> None:
 
 def test_due_lists_what_is_late_soon_and_waiting(capsys: Capture) -> None:
     start()
-    run("request S-1 --test ash --no-limit --by mira --at 2026-06-01T10:00Z")
+    run("request S-1 --test ash --any-time --by mira --at 2026-06-01T10:00Z")
     run("request S-1 --test water --within 28d --by mira --at 2026-06-01T10:00Z")
     run("request S-1 --test density --within 90min --by mira --at 2026-06-01T10:00Z")
     run("request S-1 --test sulphur --within 3h --by mira --at 2026-06-01T10:00Z")
@@ -161,3 +161,37 @@ def test_a_holding_time_that_can_not_be_read_is_refused(capsys: Capture) -> None
     with pytest.raises(SystemExit):
         run("request S-1 --test ash --within 5w --by mira")
     assert "write it like 30min, 24h or 28d" in capsys.readouterr().err
+
+
+def test_results_show_what_each_test_gave(capsys: Capture) -> None:
+    start()
+    for line in (
+        "request S-1 --test sulphur --any-time --unit 'mass %' --min 0.1 --max 0.5 --by mira",
+        "request S-1 --test ash --any-time --by mira",
+        "request S-1 --test water --any-time --by mira",
+        "open S-1 --by asha --note testing",
+        "test S-1 --test sulphur --by asha",
+        "test S-1 --test ash --by asha",
+        "result S-1 --test sulphur --value '<0.05' --unit 'mass %' --by asha",
+    ):
+        assert run(line) == 0
+    out = capsys.readouterr().out
+    assert "sulphur requested by mira, 0.1 to 0.5 mass %" in out
+    assert "To check: outside limits, sulphur is <0.05 mass %, and the limit is" in out
+    assert run("results S-1") == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "sulphur: <0.05 mass %, outside limits",
+        "ash: no result yet",
+        "water: not done yet",
+    ]
+
+
+def test_a_negative_result_is_not_taken_for_an_option(capsys: Capture) -> None:
+    start()
+    run("request S-1 --test pour-point --any-time --unit C --max -6 --by mira")
+    run("open S-1 --by asha --note testing")
+    run("test S-1 --test pour-point --by asha")
+    assert run("result S-1 --test pour-point --value -9 --unit C --by asha") == 0
+    capsys.readouterr()
+    run("results S-1")
+    assert capsys.readouterr().out == "pour-point: -9 C, within limits\n"
