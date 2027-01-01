@@ -5,7 +5,7 @@ lab sample tracking on FileMaker, with AI checks on results and Teams approvals
 
 A test result is only worth something if you can show whose hands the sample passed through. This project keeps that record and checks it at every step.
 
-**It is being built in small steps.** The custody rules, the log, the `custody` command, the holding times and the test results work today. FileMaker, the AI checks and Teams are still to come, and the [roadmap](#roadmap) shows where it stands. All data here is made up.
+**It is being built in small steps.** The custody rules, the log, the `custody` command, the holding times and the test results work today. A FileMaker client is there but not joined to the log yet. The AI checks and Teams are still to come, and the [roadmap](#roadmap) shows where it stands. All data here is made up.
 
 ## What works now
 
@@ -171,6 +171,26 @@ density: 989.4 kg/m3, within limits
 
 A result can come in after the sample has moved on or been disposed of, because the paperwork often does. Only plain numbers work for now, so a result like "clear and bright" has no place yet.
 
+## The FileMaker client
+
+Many labs already keep their samples in FileMaker, so the log will be able to live there too. The first half of that is done: a small client for the FileMaker Data API that logs in, finds records and adds them.
+
+```python
+from custody.filemaker import FileMaker
+
+with FileMaker("https://fms.example.com", "Lab Custody", account, password) as filemaker:
+    filemaker.create("Entries", {"sample": "S-1", "number": 1})
+    records = filemaker.find("Entries", {"sample": "S-1"})
+```
+
+- **It can't change or delete a record**, because entries in the log never change.
+- **A dropped connection is not tried again.** The record may have been saved before the line went dead, and a second try could add it twice. The error says so, and the next step will look before it adds.
+- **An expired session is renewed.** FileMaker ends one after 15 quiet minutes and turns the next call away, so here a second try is safe.
+- **Sample names are searched as plain text.** In a FileMaker find, `*`, `@` and `#` stand for other characters, and a sample called `S*1` would match more than itself. FileMaker also takes S-1a and S-1A for the same, so the client compares the answers once more.
+- **The password only travels over https**, except to a server on the same computer.
+
+**Not tried against a real FileMaker Server.** The tests talk over HTTP to a [stand-in](tests/fake_filemaker.py) that was written from the [Claris guide](https://help.claris.com/en/data-api-guide/). The project still needs no packages besides Python itself.
+
 ## Roadmap
 
 - [x] Custody events and rules
@@ -178,7 +198,7 @@ A result can come in after the sample has moved on or been disposed of, because 
 - [x] Storage on disk and a command line
 - [x] Holding times: warn before a sample is too old to test
 - [x] Test results with their limits
-- [ ] FileMaker Data API client
+- [x] FileMaker Data API client
 - [ ] Samples and events kept in FileMaker
 - [ ] Odd results spotted by statistics
 - [ ] AI review of odd results, in plain words
