@@ -11,8 +11,9 @@ import json
 import re
 from base64 import b64decode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
 ACCOUNT = ("lab", "pass:wörd")  # a colon and an accent, which often break a login
 
@@ -29,7 +30,9 @@ class FakeFileMaker(ThreadingHTTPServer):
         self.logins = 0
         self.calls: list[tuple[str, str]] = []
         self.break_next: str | None = None
-        """Makes the next call fail: "html", "odd json", "hang up" or "save, hang up"."""
+        """Makes the next call fail: "html", "odd json" or "hang up". The next record that
+        is added, and no other call, fails with "save, hang up" or "hang up, don't save"."""
+        self.lock = Lock()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         pass  # a connection that was dropped on purpose
@@ -40,6 +43,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
+
+    def do_GET(self) -> None:
+        self._answer("GET")
 
     def do_POST(self) -> None:
         self._answer("POST")
@@ -52,15 +58,20 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length) or b"{}")
         fake.calls.append((method, self.path))
-        broken, fake.break_next = fake.break_next, None
+        adding = method == "POST" and self.path.endswith("/records")
+        broken = None
+        if adding or "save" not in (fake.break_next or ""):
+            broken, fake.break_next = fake.break_next, None
         if broken == "html":
             return self._write(503, b"<html>Service Unavailable</html>")
         if broken == "odd json":
             return self._write(200, b'{"messages": []}')
-        if broken == "hang up":
+        if broken in ("hang up", "hang up, don't save"):
             return self.connection.close()
 
-        database, *rest = self.path.removeprefix("/fmi/data/vLatest/databases/").split("/")
+        database, *rest = (
+            urlsplit(self.path).path.removeprefix("/fmi/data/vLatest/databases/").split("/")
+        )
         if unquote(database) != "Lab Custody":
             return self._error(500, "802", "Unable to open file")
         if rest[0] == "sessions":
@@ -72,13 +83,16 @@ class _Handler(BaseHTTPRequestHandler):
             return self._error(500, "105", "Layout is missing")
         if rest[2] == "_find":
             return self._find(fake.records[layout], body)
-        if body["fieldData"].keys() & fake.unique and any(
-            row[name] == body["fieldData"].get(name)
-            for row in fake.records[layout]
-            for name in fake.unique & row.keys()
-        ):
-            return self._error(500, "504", "Value in field is not unique, as required")
-        fake.records[layout].append(body["fieldData"])
+        if method == "GET":
+            return self._range(fake.records[layout])
+        with fake.lock:
+            if body["fieldData"].keys() & fake.unique and any(
+                row[name] == body["fieldData"].get(name)
+                for row in fake.records[layout]
+                for name in fake.unique & row.keys()
+            ):
+                return self._error(500, "504", "Value in field is not unique, as required")
+            fake.records[layout].append(body["fieldData"])
         if broken == "save, hang up":
             return self.connection.close()
         return self._ok({"recordId": str(len(fake.records[layout])), "modId": "0"})
@@ -95,6 +109,21 @@ class _Handler(BaseHTTPRequestHandler):
         token = f"token-{self.server.logins}"
         self.server.tokens.add(token)
         return self._ok({"token": token})
+
+    def _range(self, rows: list[dict[str, Any]]) -> None:
+        wanted = {name: values[0] for name, values in parse_qs(urlsplit(self.path).query).items()}
+        (order,) = json.loads(wanted["_sort"])
+        assert order["sortOrder"] == "ascend"
+        numbered = [
+            {"recordId": str(n), "modId": "0", "fieldData": row, "portalData": {}}
+            for n, row in enumerate(rows, start=1)
+        ]
+        numbered.sort(key=lambda record: str(record["fieldData"][order["fieldName"]]).zfill(9))
+        start, size = int(wanted["_offset"]) - 1, int(wanted["_limit"])
+        if not numbered[start:]:
+            code = "101" if numbered else "401"
+            return self._error(500, code, "Record is missing")
+        return self._ok({"data": numbered[start : start + size]})
 
     def _find(self, rows: list[dict[str, Any]], body: dict[str, Any]) -> None:
         wanted = {name: self._plain(text) for name, text in body["query"][0].items()}

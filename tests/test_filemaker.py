@@ -1,18 +1,9 @@
 from collections.abc import Iterator
-from threading import Thread
 
 import pytest
 
 from custody.filemaker import FileMaker, FileMakerError, NoAnswer, NotUnique
 from fake_filemaker import ACCOUNT, FakeFileMaker
-
-
-@pytest.fixture
-def server() -> Iterator[FakeFileMaker]:
-    with FakeFileMaker() as fake:
-        Thread(target=fake.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-        yield fake
-        fake.shutdown()
 
 
 @pytest.fixture
@@ -167,3 +158,17 @@ def test_an_address_that_is_wrong_or_unsafe_is_refused(address: str, message: st
 
 def test_a_normal_address_is_accepted() -> None:
     FileMaker("https://fms.example.com:8443/", "Lab Custody", *ACCOUNT)
+
+
+@pytest.mark.parametrize("count", [0, 1, 4, 5, 6, 10])
+def test_a_whole_table_is_read_page_by_page_and_in_order(
+    server: FakeFileMaker, client: FileMaker, count: int
+) -> None:
+    server.records["Entries"] = [{"number": n} for n in reversed(range(count))]
+    found = client.all("Entries", sort="number", page_size=5)
+    assert [r.fields["number"] for r in found] == list(range(count))
+
+
+def test_a_table_that_is_not_there_is_not_taken_for_an_empty_one(client: FileMaker) -> None:
+    with pytest.raises(FileMakerError, match="Layout is missing"):
+        client.all("Nope", sort="number")

@@ -1,6 +1,6 @@
 """A small client for the FileMaker Data API, with only what a custody log needs.
 
-It logs in, finds records and adds them. It can't change or delete one, because
+It logs in, reads records and adds them. It can't change or delete one, because
 entries in the log are never changed.
 
 Claris describes the API at https://help.claris.com/en/data-api-guide/.
@@ -18,9 +18,10 @@ from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnec
 from ssl import SSLContext
 from types import TracebackType
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 _OK = "0"
+_NO_SUCH_RECORD = "101"
 _NOTHING_FOUND = "401"
 _NOT_UNIQUE = "504"
 _TOKEN_EXPIRED = "952"
@@ -143,6 +144,25 @@ class FileMaker:
             offset += page_size
         return [r for r in found if all(r.fields.get(name) == v for name, v in where.items())]
 
+    def all(self, layout: str, sort: str, *, page_size: int = 1000) -> list[Record]:
+        """Every record of a layout, sorted by one field, lowest first."""
+        path = f"/layouts/{quote(layout, safe='')}/records"
+        order = json.dumps([{"fieldName": sort, "sortOrder": "ascend"}])
+        found: list[Record] = []
+        while True:
+            wanted = {"_offset": len(found) + 1, "_limit": page_size, "_sort": order}
+            try:
+                page = self._call("GET", f"{path}?{urlencode(wanted)}", None).get("data", [])
+            except FileMakerError as error:
+                # The guide doesn't say how an empty table or a page past the end answers.
+                # Both of these codes mean that there is nothing there.
+                if error.code not in (_NOTHING_FOUND, _NO_SUCH_RECORD):
+                    raise
+                page = []
+            found += [Record(str(row["recordId"]), dict(row["fieldData"])) for row in page]
+            if len(page) < page_size:
+                return found
+
     def create(self, layout: str, fields: Mapping[str, str | int]) -> str:
         """Add one record and return FileMaker's ID for it.
 
@@ -151,7 +171,7 @@ class FileMaker:
         path = f"/layouts/{quote(layout, safe='')}/records"
         return str(self._call("POST", path, {"fieldData": dict(fields)})["recordId"])
 
-    def _call(self, method: str, path: str, body: dict[str, Any]) -> dict[str, Any]:
+    def _call(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
         if self._token is not None:
             try:
                 return self._send(method, path, body, f"Bearer {self._token}")

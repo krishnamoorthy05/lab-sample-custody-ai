@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Protocol
 
 from custody.events import Event
 from custody.log import Entry, Log, LogError
@@ -28,7 +29,7 @@ _READABLE = (1, 2, 3)
 
 
 class StoreError(Exception):
-    """The log file can't be used."""
+    """The place where the log is kept can't be used."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +40,23 @@ class Recorded:
     sample: Custody
     findings: tuple[Finding, ...]
     """Only the findings that this event brought up."""
+
+    @classmethod
+    def add(cls, log: Log, event: Event) -> Recorded:
+        """Append the event to ``log`` and say what came of it."""
+        before = log.samples.get(event.sample_id)
+        entry = log.append(event)
+        after = log.sample(event.sample_id)
+        known = len(before.findings) if before else 0
+        return cls(entry, after, after.findings[known:])
+
+
+class Keeper(Protocol):
+    """Anything that can keep a log: a file here, or a FileMaker database."""
+
+    def load(self, *, seen: str | None = None) -> Log: ...
+
+    def record(self, event: Event) -> Recorded: ...
 
 
 class Store:
@@ -75,18 +93,15 @@ class Store:
         """Add one event, or raise and leave the file as it was."""
         with self._open() as db:
             db.execute("BEGIN IMMEDIATE")
-            log = Log(_read(db))
-            before = log.samples.get(event.sample_id)
-            entry = log.append(event)
+            done = Recorded.add(Log(_read(db)), event)
+            entry = done.entry
             db.execute(
                 "INSERT INTO entries (number, previous, hash, event) VALUES (?, ?, ?, ?)",
-                (entry.number, entry.previous, entry.hash, json.dumps(event.as_dict())),
+                (entry.number, entry.previous, entry.hash, write_event(event)),
             )
             db.execute(f"PRAGMA user_version = {_VERSION}")
             db.execute("COMMIT")
-        after = log.sample(event.sample_id)
-        known = len(before.findings) if before else 0
-        return Recorded(entry, after, after.findings[known:])
+        return done
 
     @contextmanager
     def _open(self) -> Iterator[sqlite3.Connection]:
@@ -118,8 +133,17 @@ class Store:
 def _read(db: sqlite3.Connection) -> Iterator[Entry]:
     rows = db.execute("SELECT number, previous, hash, event FROM entries ORDER BY number")
     for place, (number, previous, digest, text) in enumerate(rows, start=1):
-        try:
-            event = Event.from_dict(json.loads(text))
-        except (TypeError, ValueError) as error:
-            raise LogError(place, f"it can't be read: {error}") from error
-        yield Entry(number, previous, event, digest)
+        yield Entry(number, previous, read_event(place, text), digest)
+
+
+def write_event(event: Event) -> str:
+    """The event as one line of plain ASCII, which every database keeps as it is."""
+    return json.dumps(event.as_dict())
+
+
+def read_event(place: int, text: Any) -> Event:
+    """Read an event back. ``place`` is the entry to name when that fails."""
+    try:
+        return Event.from_dict(json.loads(text))
+    except (TypeError, ValueError) as error:
+        raise LogError(place, f"it can't be read: {error}") from error
