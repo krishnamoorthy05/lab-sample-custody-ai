@@ -5,7 +5,7 @@ lab sample tracking on FileMaker, with AI checks on results and Teams approvals
 
 A test result is only worth something if you can show whose hands the sample passed through. This project keeps that record and checks it at every step.
 
-**It is being built in small steps.** The custody rules, the log, the `custody` command, the holding times and the test results work today. A FileMaker client is there but not joined to the log yet. The AI checks and Teams are still to come, and the [roadmap](#roadmap) shows where it stands. All data here is made up.
+**It is being built in small steps.** The custody rules, the log, the `custody` command, the holding times and the test results work today. The log can also be kept in FileMaker. The AI checks and Teams are still to come, and the [roadmap](#roadmap) shows where it stands. All data here is made up.
 
 ## What works now
 
@@ -171,23 +171,21 @@ density: 989.4 kg/m3, within limits
 
 A result can come in after the sample has moved on or been disposed of, because the paperwork often does. Only plain numbers work for now, so a result like "clear and bright" has no place yet.
 
-## The FileMaker client
+## The log in FileMaker
 
-Many labs already keep their samples in FileMaker, so the log will be able to live there too. The first half of that is done: a small client for the FileMaker Data API that logs in, finds records and adds them.
+Many labs already keep their samples in FileMaker, so the log can live there too. Set four environment variables, and the same commands work with `--filemaker` in front:
 
-```python
-from custody.filemaker import FileMaker
-
-with FileMaker("https://fms.example.com", "Lab Custody", account, password) as filemaker:
-    filemaker.create("Entries", {"sample": "S-1", "number": 1})
-    records = filemaker.find("Entries", {"sample": "S-1"})
+```bash
+custody --filemaker collect S-1 --by asha --place "Tank 4" --seal A1
+custody --filemaker due
 ```
 
-- **It can't change or delete a record**, because entries in the log never change.
-- **A dropped connection is not tried again.** The record may have been saved before the line went dead, and a second try could add it twice. The error says so, and the next step will look before it adds.
-- **An expired session is renewed.** FileMaker ends one after 15 quiet minutes and turns the next call away, so here a second try is safe.
-- **Sample names are searched as plain text.** In a FileMaker find, `*`, `@` and `#` stand for other characters, and a sample called `S*1` would match more than itself. FileMaker also takes S-1a and S-1A for the same, so the client compares the answers once more.
-- **The password only travels over https**, except to a server on the same computer.
+[docs/filemaker.md](docs/filemaker.md) says how to make the table, the layout and the account.
+
+- **Two people at once:** the Data API can't lock a table, so the entry number has to be unique there. When two people record at the same moment, FileMaker turns one away. The tool then reads the log again, checks the event against it and takes the next number.
+- **A dropped connection:** the entry may have been saved before the line went dead. The tool looks, and sends it again only if it isn't there. The unique number keeps it from being added twice.
+- **Changes made in FileMaker show up**, just as they do in the file. The tool itself has no way to change or delete a record.
+- **Sample names and passwords:** names are kept apart by upper and lower case, which FileMaker's own finds don't do. The password comes from the environment and only travels over https, except to a server on the same computer.
 
 **Not tried against a real FileMaker Server.** The tests talk over HTTP to a [stand-in](tests/fake_filemaker.py) that was written from the [Claris guide](https://help.claris.com/en/data-api-guide/). The project still needs no packages besides Python itself.
 
@@ -199,7 +197,7 @@ with FileMaker("https://fms.example.com", "Lab Custody", account, password) as f
 - [x] Holding times: warn before a sample is too old to test
 - [x] Test results with their limits
 - [x] FileMaker Data API client
-- [ ] Samples and events kept in FileMaker
+- [x] Samples and events kept in FileMaker
 - [ ] Odd results spotted by statistics
 - [ ] AI review of odd results, in plain words
 - [ ] Approval cards in Microsoft Teams

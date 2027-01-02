@@ -7,6 +7,7 @@ import pytest
 
 from custody import Store
 from custody.cli import main
+from fake_filemaker import ACCOUNT, FakeFileMaker
 
 README = Path(__file__).parent.parent / "README.md"
 Capture = pytest.CaptureFixture[str]
@@ -195,3 +196,46 @@ def test_a_negative_result_is_not_taken_for_an_option(capsys: Capture) -> None:
     capsys.readouterr()
     run("results S-1")
     assert capsys.readouterr().out == "pour-point: -9 C, within limits\n"
+
+
+@pytest.fixture
+def settings(server: FakeFileMaker, monkeypatch: pytest.MonkeyPatch) -> None:
+    values = (server.url, "Lab Custody", *ACCOUNT)
+    for name, value in zip(("SERVER", "DATABASE", "ACCOUNT", "PASSWORD"), values, strict=True):
+        monkeypatch.setenv(f"CUSTODY_FILEMAKER_{name}", value)
+
+
+def test_the_same_commands_work_with_the_log_in_filemaker(
+    server: FakeFileMaker, settings: None, capsys: Capture
+) -> None:
+    line = "--filemaker collect S-1 --by asha --place Tank --seal A1 --at 2026-06-01T09:00Z"
+    assert run(line) == 0
+    assert run("--filemaker status") == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Entry 1: S-1 collected by asha at Tank, seal A1",
+        "S-1 is held by asha at Tank",
+    ]
+    assert len(server.records["Entries"]) == 1
+    assert server.tokens == set()  # logged out
+    assert not Path("custody.db").exists()
+
+
+def test_a_missing_setting_is_named(
+    settings: None, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    monkeypatch.delenv("CUSTODY_FILEMAKER_ACCOUNT")
+    assert run("--filemaker status") == 1
+    assert capsys.readouterr().err == "Not done: set CUSTODY_FILEMAKER_ACCOUNT first\n"
+
+
+def test_a_server_without_https_is_refused_in_one_line(
+    settings: None, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    monkeypatch.setenv("CUSTODY_FILEMAKER_SERVER", "http://fms.example.com")
+    assert run("--filemaker status") == 1
+    assert "must use https" in capsys.readouterr().err
+
+
+def test_a_table_is_not_made_from_here(capsys: Capture) -> None:
+    assert run("--filemaker init") == 1
+    assert "docs/filemaker.md" in capsys.readouterr().err

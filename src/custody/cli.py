@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 from custody.due import waiting
 from custody.events import Action, Event
+from custody.filemaker import FileMaker
+from custody.filemaker_store import FileMakerStore
 from custody.log import LogError
 from custody.results import describe_limits, with_unit
 from custody.rules import Custody, CustodyError, Status, describe_length
-from custody.store import Store, StoreError
+from custody.store import Keeper, Store, StoreError
 
 _COMMANDS: dict[str, tuple[Action, str]] = {
     "collect": (Action.COLLECTED, "a sample was taken and sealed"),
@@ -54,7 +58,13 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="custody", description="Keep the chain of custody of lab samples."
     )
-    parser.add_argument("--log", default="custody.db", help="the log file (default: %(default)s)")
+    place = parser.add_mutually_exclusive_group()
+    place.add_argument("--log", default="custody.db", help="the log file (default: %(default)s)")
+    place.add_argument(
+        "--filemaker",
+        action="store_true",
+        help="use the log in FileMaker, as the CUSTODY_FILEMAKER_ variables say",
+    )
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     commands.add_parser("init", help="start a new log")
 
@@ -148,13 +158,31 @@ def _where(sample: Custody) -> str:
     return text
 
 
+@contextmanager
+def _keeper(args: argparse.Namespace) -> Iterator[Keeper]:
+    if not args.filemaker:
+        yield Store(args.log)
+        return
+    # From the environment, because a password typed in a command stays in its history.
+    names = [f"CUSTODY_FILEMAKER_{name}" for name in ("SERVER", "DATABASE", "ACCOUNT", "PASSWORD")]
+    if missing := [name for name in names if not os.environ.get(name)]:
+        raise StoreError(f"set {', '.join(missing)} first")
+    with FileMaker(*(os.environ[name] for name in names)) as client:
+        yield FileMakerStore(client)
+
+
 def _run(args: argparse.Namespace) -> None:
     if args.command == "init":
+        if args.filemaker:
+            raise StoreError("the table is made in FileMaker Pro; docs/filemaker.md says how")
         Store.create(args.log)
         print(f"Started a new log in {args.log}")
         return
+    with _keeper(args) as keeper:
+        _use(keeper, args)
 
-    store = Store(args.log)
+
+def _use(keeper: Keeper, args: argparse.Namespace) -> None:
     if args.command in _COMMANDS:
         given = vars(args)
         event = Event(
@@ -174,14 +202,14 @@ def _run(args: argparse.Namespace) -> None:
             at_most=given.get("max"),
             value=given.get("value"),
         )
-        done = store.record(event)
+        done = keeper.record(event)
         print(f"Entry {done.entry.number}: {event.sample_id} {_describe(event)}")
         for finding in done.findings:
             print(f"To check: {finding.kind}, {finding.detail}")
         return
 
     if args.command == "verify":
-        log = store.load(seen=args.seen)
+        log = keeper.load(seen=args.seen)
         against = ", and the hash you noted is there" if args.seen else ""
         count = len(log.entries)
         entries = "1 entry" if count == 1 else f"{count} entries"
@@ -189,7 +217,7 @@ def _run(args: argparse.Namespace) -> None:
         print(f"Last hash: {log.head}")
         return
 
-    log = store.load()
+    log = keeper.load()
     if args.command == "due":
         now = args.at or datetime.now(UTC)
         for item in waiting(log.samples.values(), now):
@@ -201,7 +229,7 @@ def _run(args: argparse.Namespace) -> None:
         return
 
     if args.sample is not None and args.sample not in log.samples:
-        raise StoreError(f"there is no sample {args.sample} in {args.log}")
+        raise StoreError(f"there is no sample {args.sample} in this log")
     if args.command == "results":
         for request in log.sample(args.sample).requests:
             if request.result:
